@@ -592,10 +592,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let keyState = (keyFlags & 0xFF00) >> 8
         let keyDown = keyState == 0x0A
 
-        // Only handle key down
+        let isHandledMediaKey = keyCode == NX_KEYTYPE_SOUND_UP ||
+            keyCode == NX_KEYTYPE_SOUND_DOWN || keyCode == NX_KEYTYPE_MUTE
+
+        // Caps Lock and other auxiliary keys need their release events too.
         guard keyDown else {
-            // If Focusrite is active, suppress key-up too; otherwise pass through
-            return isFocusriteActive ? nil : Unmanaged.passRetained(event)
+            return isHandledMediaKey && isFocusriteActive ? nil : Unmanaged.passRetained(event)
         }
 
         // If Focusrite is not the default output, pass media keys through to the system
