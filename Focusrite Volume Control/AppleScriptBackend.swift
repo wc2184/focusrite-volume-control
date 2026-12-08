@@ -65,18 +65,15 @@ class AppleScriptBackend: VolumeBackend {
             let writeVersion = playbackWriteVersion
             // AX reaches FC2 on any desktop; System Events only sees windows
             // that are minimized or on the current desktop.
-            if AXIsProcessTrusted(), let reading = try? await fastPlaybackWriter.read() {
-                isFC2Verified = true
-                if writeVersion == playbackWriteVersion {
-                    _state.playbackVolume = reading.volume
-                    _state.directMonitorEnabled = reading.directMonitor
-                }
-                _state.isConnected = true
-                _state.statusMessage = "Connected"
-                stateSubject.send(_state)
-                return .success
+            if AXIsProcessTrusted(), let result = try? await refreshNative(writeVersion: writeVersion) {
+                return result
             }
+            // A failed native read must force a fresh lookup and tab selection.
+            isFC2Verified = false
             try await ensureReady()
+            if AXIsProcessTrusted(), let result = try? await refreshNative(writeVersion: writeVersion) {
+                return result
+            }
             let script = """
             tell application "System Events"
                 tell process "\(fc2Process)"
@@ -107,6 +104,19 @@ class AppleScriptBackend: VolumeBackend {
             stateSubject.send(_state)
             return .error(error.localizedDescription)
         }
+    }
+
+    private func refreshNative(writeVersion: Int) async throws -> VolumeResult {
+        let reading = try await fastPlaybackWriter.read()
+        isFC2Verified = true
+        if writeVersion == playbackWriteVersion {
+            _state.playbackVolume = reading.volume
+            _state.directMonitorEnabled = reading.directMonitor
+        }
+        _state.isConnected = true
+        _state.statusMessage = "Connected"
+        stateSubject.send(_state)
+        return .success
     }
 
     // MARK: - Playback Volume
@@ -219,6 +229,20 @@ class AppleScriptBackend: VolumeBackend {
             logger.info("✅ FC2 already running")
         }
 
+        // FC2 1.1232 moved Direct into the Mixer view. Select it explicitly,
+        // then resolve the named playback controls in either UI layout.
+        if AXIsProcessTrusted() {
+            do {
+                try await fastPlaybackWriter.prepareDirectView()
+                _ = try await fastPlaybackWriter.read()
+                isFC2Verified = true
+                logger.info("✅ FC2 playback controls found")
+                return
+            } catch {
+                logger.debug("Native FC2 view preparation unavailable: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
         // System Events sees FC2's window only when it is minimized or on the
         // current desktop (the AX paths above reach it anywhere). Never
         // activate or minimize FC2 here: that takes focus, switches desktops,
@@ -323,6 +347,16 @@ class AppleScriptBackend: VolumeBackend {
     /// Set Direct Monitor state
     private func setDirectMonitor(enabled: Bool) async throws {
         try await ensureReady()
+
+        if AXIsProcessTrusted() {
+            do {
+                try await fastPlaybackWriter.setDirectMonitor(enabled)
+                return
+            } catch {
+                fastPlaybackWriter.invalidate()
+                logger.debug("Native AX Direct Monitor write unavailable: \(error.localizedDescription, privacy: .public)")
+            }
+        }
 
         // FC2 returns true/false for checkbox values
         let targetValue = enabled ? "true" : "false"
@@ -497,6 +531,77 @@ private final class AXPlaybackWriter {
         }
     }
 
+    func prepareDirectView() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    guard let app = NSRunningApplication.runningApplications(
+                        withBundleIdentifier: "com.focusrite.control").first else {
+                        throw AXWriteError.unavailable
+                    }
+                    let root = AXUIElementCreateApplication(app.processIdentifier)
+                    AXUIElementSetMessagingTimeout(root, 0.5)
+                    guard let window = FC2Window.element(in: root) else {
+                        throw AXWriteError.unavailable
+                    }
+
+                    // Legacy FC2 exposes Direct in the main navigation. Newer
+                    // versions require Mixer first, then Direct in Mix navigation.
+                    for _ in 0..<40 {
+                        if let direct = self.descendant(in: window, where: {
+                            self.role(of: $0) == (kAXCheckBoxRole as String) &&
+                                self.name(of: $0) == "Direct"
+                        }) {
+                            if try !self.isChecked(direct) {
+                                try self.check(AXUIElementPerformAction(
+                                    direct, kAXPressAction as CFString))
+                            }
+                            self.controls = nil
+                            Thread.sleep(forTimeInterval: 0.15)
+                            continuation.resume()
+                            return
+                        }
+                        if let mixer = self.descendant(in: window, where: {
+                            self.role(of: $0) == (kAXCheckBoxRole as String) &&
+                                self.name(of: $0) == "Mixer"
+                        }), try !self.isChecked(mixer) {
+                            try self.check(AXUIElementPerformAction(
+                                mixer, kAXPressAction as CFString))
+                        }
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    throw AXWriteError.unavailable
+                } catch {
+                    self.controls = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func setDirectMonitor(_ enabled: Bool) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    let controls = try self.resolveControls()
+                    let value = try self.attribute(kAXValueAttribute as CFString,
+                                                   of: controls.directMonitor)
+                    let current = (value as? NSNumber)?.boolValue == true ||
+                        (value as? String)?.lowercased() == "true" ||
+                        (value as? String) == "1"
+                    if current != enabled {
+                        try self.check(AXUIElementPerformAction(
+                            controls.directMonitor, kAXPressAction as CFString))
+                    }
+                    continuation.resume()
+                } catch {
+                    self.controls = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private func resolveControls() throws -> Controls {
         guard let app = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.focusrite.control").first else {
@@ -509,20 +614,39 @@ private final class AXPlaybackWriter {
         guard let window = FC2Window.element(in: root) else {
             throw AXWriteError.unavailable
         }
-        let groups = try elements(kAXChildrenAttribute as CFString, of: window)
-            .filter { role(of: $0) == (kAXGroupRole as String) }
-        guard groups.count >= 5 else { throw AXWriteError.unavailable }
-        let playbackGroups = try elements(kAXChildrenAttribute as CFString, of: groups[4])
-        guard let playback = playbackGroups.first(where: { name(of: $0) == "Playback 1 - 2" }),
+        // Older FC2 versions put the channel strips in the window's fifth
+        // group. FC2 1.1232 nests them under Mixer > Direct, and moves Direct
+        // Monitor inside its own group. Search by role and name for both layouts.
+        guard let playback = descendant(in: window, where: {
+                  self.role(of: $0) == (kAXGroupRole as String) &&
+                      self.name(of: $0) == "Playback 1 - 2"
+              }),
               let slider = try elements(kAXChildrenAttribute as CFString, of: playback)
                 .first(where: { role(of: $0) == (kAXSliderRole as String) && name(of: $0) == "Level" }),
-              let monitor = try elements(kAXChildrenAttribute as CFString, of: window)
-                .first(where: { role(of: $0) == (kAXCheckBoxRole as String) && name(of: $0) == "Direct Monitor" })
+              let monitor = descendant(in: window, where: {
+                  self.role(of: $0) == (kAXCheckBoxRole as String) &&
+                      self.name(of: $0)?.hasPrefix("Direct Monitor") == true
+              })
         else { throw AXWriteError.unavailable }
 
         let found = Controls(pid: app.processIdentifier, slider: slider, directMonitor: monitor)
         controls = found
         return found
+    }
+
+    private func descendant(in element: AXUIElement, depth: Int = 0,
+                            where predicate: (AXUIElement) -> Bool) -> AXUIElement? {
+        guard depth < 32,
+              let children = try? elements(kAXChildrenAttribute as CFString, of: element) else {
+            return nil
+        }
+        for child in children {
+            if predicate(child) { return child }
+            if let match = descendant(in: child, depth: depth + 1, where: predicate) {
+                return match
+            }
+        }
+        return nil
     }
 
     private func elements(_ key: CFString, of element: AXUIElement) throws -> [AXUIElement] {
@@ -549,6 +673,13 @@ private final class AXPlaybackWriter {
                !value.isEmpty { return value }
         }
         return nil
+    }
+
+    private func isChecked(_ element: AXUIElement) throws -> Bool {
+        let value = try attribute(kAXValueAttribute as CFString, of: element)
+        return (value as? NSNumber)?.boolValue == true ||
+            (value as? String)?.lowercased() == "true" ||
+            (value as? String) == "1"
     }
 
     private func check(_ error: AXError) throws {
