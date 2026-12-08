@@ -55,6 +55,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        applyDockVisibilityPreference()
         confirmedDockVolume.start()
 
         // Initialize volume controller with AppleScript backend
@@ -124,6 +125,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Gate media key tap + connection on permissions
         showOnboardingIfNeeded()
+    }
+
+    // Preserve Dock behavior by default while allowing menu-bar-only use.
+    private func applyDockVisibilityPreference() {
+        let showDock = UserDefaults.standard.object(forKey: "showDockIcon") as? Bool ?? true
+        NSApp.setActivationPolicy(showDock ? .regular : .accessory)
     }
 
     // MARK: - Onboarding
