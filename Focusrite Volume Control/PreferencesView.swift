@@ -11,6 +11,7 @@ struct PreferencesView: View {
     @ObservedObject var volumeController: VolumeController
     @ObservedObject var shortcutManager = ShortcutManager.shared
     @ObservedObject var launchAtLogin = LaunchAtLoginManager.shared
+    @AppStorage("showDockIcon") private var showDockIcon = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -25,6 +26,19 @@ struct PreferencesView: View {
                             Toggle("Launch at Login", isOn: $launchAtLogin.isEnabled)
 
                             Text("Start automatically when you log in")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .padding(.leading, 20)
+                        }
+
+                        // Keep the menu-bar app available without a Dock icon.
+                        VStack(alignment: .leading, spacing: 2) {
+                            Toggle("Show in Dock", isOn: $showDockIcon)
+                                .onChange(of: showDockIcon) { visible in
+                                    NSApp.setActivationPolicy(visible ? .regular : .accessory)
+                                }
+
+                            Text("Turn off to keep Volume Control in the menu bar only")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .padding(.leading, 20)

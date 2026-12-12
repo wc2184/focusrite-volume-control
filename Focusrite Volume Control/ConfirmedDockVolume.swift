@@ -115,11 +115,11 @@ final class ConfirmedDockVolume {
         guard let window = FC2Window.element(in: root) else {
             throw DockReadError.unavailable
         }
-        let groups = try elements(kAXChildrenAttribute as CFString, of: window)
-            .filter { role(of: $0) == (kAXGroupRole as String) }
-        guard groups.count >= 5 else { throw DockReadError.unavailable }
-        let playbackGroups = try elements(kAXChildrenAttribute as CFString, of: groups[4])
-        guard let playback = playbackGroups.first(where: { name(of: $0) == "Playback 1 - 2" }),
+        // Support both the legacy Direct tab and FC2 1.1232's nested Mixer UI.
+        guard let playback = descendant(in: window, where: {
+                  self.role(of: $0) == (kAXGroupRole as String) &&
+                      self.name(of: $0) == "Playback 1 - 2"
+              }),
               let level = try elements(kAXChildrenAttribute as CFString, of: playback)
                 .first(where: { role(of: $0) == (kAXSliderRole as String) && name(of: $0) == "Level" })
         else { throw DockReadError.unavailable }
@@ -157,6 +157,21 @@ final class ConfirmedDockVolume {
         observer = nil
         slider = nil
         processID = 0
+    }
+
+    private func descendant(in element: AXUIElement, depth: Int = 0,
+                            where predicate: (AXUIElement) -> Bool) -> AXUIElement? {
+        guard depth < 32,
+              let children = try? elements(kAXChildrenAttribute as CFString, of: element) else {
+            return nil
+        }
+        for child in children {
+            if predicate(child) { return child }
+            if let match = descendant(in: child, depth: depth + 1, where: predicate) {
+                return match
+            }
+        }
+        return nil
     }
 
     private func elements(_ key: CFString, of element: AXUIElement) throws -> [AXUIElement] {
